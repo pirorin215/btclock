@@ -72,6 +72,7 @@ class BleConnectionManager(
                     }
                     BluetoothAdapter.STATE_ON -> {
                         logManager.addDebugLog("Bluetooth turned ON - attempting reconnection")
+                        userInitiatedDisconnect = false
                         // Bluetooth ON時に再接続を試みる
                         scope.launch {
                             delay(1000L) // Bluetoothが完全に有効になるのを待つ
@@ -83,7 +84,8 @@ class BleConnectionManager(
         }
     }
 
-    // Flag to track if user initiated disconnect (power off, bike turned off, etc.)
+    // Flag to track if user explicitly requested disconnect (e.g. stopAppServices / BT OFF)
+    @Volatile
     private var userInitiatedDisconnect = false
 
     // Periodic job to check BleScanService health
@@ -111,10 +113,6 @@ class BleConnectionManager(
             // Handle disconnection signal
             when (state) {
                 is ConnectionState.Disconnected, is ConnectionState.Error -> {
-                    // For normal disconnections (power off, bike turned off), set flag to prevent reconnection
-                    if (state is ConnectionState.Disconnected) {
-                        userInitiatedDisconnect = true
-                    }
                     scope.launch { _disconnectSignal.emit(Unit) }
                 }
                 else -> {}
@@ -303,8 +301,13 @@ class BleConnectionManager(
     fun forceReconnect() {
         logManager.addLog("Force reconnect")
         userInitiatedDisconnect = false // Reset flag to allow reconnection
+        consecutivePoorRssiCount = 0
         scope.launch {
-            disconnect()
+            // disconnect() 経由だと userInitiatedDisconnect = true が上書きされるため、
+            // 直接 repository を切断・解放して再スキャンへ進める
+            repository.disconnect()
+            repository.close()
+            _connectionStateFlow.value = ConnectionState.Disconnected
             delay(500L) // Give a short delay for the stack to clear
             restartScan(forceScan = true)
         }
