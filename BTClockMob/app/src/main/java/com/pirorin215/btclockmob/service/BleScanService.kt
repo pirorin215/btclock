@@ -137,22 +137,16 @@ class BleScanService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         Log.d(TAG, "BleScanService onStartCommand")
 
-        // Android 14以降でconnectedDeviceタイプのforeground serviceには権限が必要
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            val hasBluetoothConnect = checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) ==
-                    android.content.pm.PackageManager.PERMISSION_GRANTED
-            val hasBluetoothScan = checkSelfPermission(android.Manifest.permission.BLUETOOTH_SCAN) ==
-                    android.content.pm.PackageManager.PERMISSION_GRANTED
-
-            if (!hasBluetoothConnect && !hasBluetoothScan) {
-                Log.e(TAG, "Bluetooth permissions not granted. Cannot start foreground service.")
-                // 権限がない場合はforeground serviceを開始せず、サービスを停止
-                stopSelf()
-                return START_NOT_STICKY
-            }
+        // 必須権限チェックと startForeground を PermissionGuard で一括実行（API 26〜36 対応）。
+        if (!com.pirorin215.permissioncore.PermissionGuard.startBleForegroundOrStop(
+                this,
+                NOTIFICATION_ID,
+                buildNotification().build()
+            )
+        ) {
+            return START_NOT_STICKY
         }
 
-        startForeground(NOTIFICATION_ID, buildNotification().build()) // Moved here
         startBleScan()
 
         return START_STICKY // サービスが強制終了されても再起動する

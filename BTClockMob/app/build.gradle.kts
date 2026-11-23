@@ -85,6 +85,10 @@ dependencies {
     implementation(libs.koin.android)
     implementation(libs.koin.androidx.compose)
 
+    // 権限チェック・案内 UI 共有モジュール（composite build）
+    implementation("com.pirorin215:permissioncore:1.0")
+    implementation("com.pirorin215:permissioncore-compose:1.0")
+
     testImplementation(libs.junit)
     testImplementation("io.mockk:mockk:1.13.5")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.7.3")

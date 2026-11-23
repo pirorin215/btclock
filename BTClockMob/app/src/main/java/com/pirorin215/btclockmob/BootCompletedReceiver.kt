@@ -34,10 +34,12 @@ class BootCompletedReceiver : BroadcastReceiver(), KoinComponent {
                     if (autoStartOnBoot) {
                         Log.d(TAG, "Auto-start on boot is enabled. Starting BleScanService.")
                         val serviceIntent = Intent(context, BleScanService::class.java)
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                            context.startForegroundService(serviceIntent)
-                        } else {
-                            context.startService(serviceIntent)
+                        val started = com.pirorin215.permissioncore.PermissionGuard.safeStartBleScanService(
+                            context,
+                            serviceIntent
+                        )
+                        if (!started) {
+                            Log.w(TAG, "Skipped BleScanService start on boot (permissions missing or bg-start blocked).")
                         }
                     } else {
                         Log.d(TAG, "Auto-start on boot is disabled. Not starting BleScanService.")

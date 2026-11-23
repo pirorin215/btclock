@@ -344,12 +344,15 @@ class BleConnectionManager(
             if (!isRunning) {
                 logManager.addLog("BleScanService is not running. Restarting...", LogLevel.ERROR)
                 val serviceIntent = Intent(context, BleScanService::class.java)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    context.startForegroundService(serviceIntent)
+                val started = com.pirorin215.permissioncore.PermissionGuard.safeStartBleScanService(
+                    context,
+                    serviceIntent
+                )
+                if (started) {
+                    logManager.addDebugLog("BleScanService restart command sent")
                 } else {
-                    context.startService(serviceIntent)
+                    logManager.addDebugLog("BleScanService restart skipped (permissions missing or bg-start blocked)")
                 }
-                logManager.addDebugLog("BleScanService restart command sent")
             } else {
                 // v1.4.10: サービスが生きていてもスキャンだけ停止したまま放置されると、
                 // 接続はスキャン発見経由のみ(v1.4.9)なので再接続できなくなる。
