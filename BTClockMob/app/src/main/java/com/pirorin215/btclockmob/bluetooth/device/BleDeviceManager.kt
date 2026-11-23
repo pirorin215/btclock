@@ -1,54 +1,44 @@
 package com.pirorin215.btclockmob.bluetooth.device
 
 import com.pirorin215.btclockmob.bluetooth.constants.BleConstants
-import com.pirorin215.btclockmob.data.ConnectionState
 import com.pirorin215.btclockmob.constants.BleTimeoutConstants
-import com.pirorin215.btclockmob.constants.TimeConstants
+import com.pirorin215.btclockmob.data.ConnectionState
 import com.pirorin215.btclockmob.data.toUtf8String
 import com.pirorin215.btclockmob.viewModel.BleOperation
 import com.pirorin215.btclockmob.viewModel.LogManager
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.ByteArrayOutputStream
 
 /**
- * BLEデバイスの操作を管理するクラス
+ * BLEデバイスの操作（時刻同期・バッテリー電圧取得・機能probe）を管理するクラス。
  *
- * 役割:
- * - 時刻同期の実行
- *
- * @property scope コルーチンスコープ
- * @property sendCommand BLEコマンド送信関数
- * @property logManager ログマネージャー
- * @property _currentOperation 現在のBLE操作状態
- * @property bleMutex BLE操作の排他制御用ミューテックス
+ * - 未呼び出しのデッドコードだった `startTimeSyncJob` / `stopTimeSyncJob` を削除（[M-8]）
+ * - `sendCommand` が `false`（未接続／特性未解決）を返した場合はタイムアウトまで待たず即失敗返却（[M-8]）
+ * - [onDisconnected] により切断時に進行中の `CompletableDeferred` を即座にアンブロック（[M-8]）
  */
 class BleDeviceManager(
-    private val scope: CoroutineScope,
-    private val sendCommand: (String) -> Unit,
+    private val sendCommand: (String) -> Boolean,
     private val logManager: LogManager,
     private val _currentOperation: MutableStateFlow<BleOperation>,
     private val bleMutex: Mutex
 ) {
-    // --- 内部プロパティ ---
-    private val rawResponseBuffer = java.io.ByteArrayOutputStream()
-    private var currentCommandCompletion: CompletableDeferred<Pair<Boolean, String?>>? = null
-    private var timeSyncJob: Job? = null
+    private val rawResponseBuffer = ByteArrayOutputStream()
 
-    // --- 公開メソッド ---
+    @Volatile
+    private var currentCommandCompletion: CompletableDeferred<Pair<Boolean, String?>>? = null
 
     /**
-     * 時刻同期を実行する
-     *
-     * @param connectionState 現在の接続状態
-     * @return 成功時true、失敗時false
+     * GATT 切断時に呼び出し、応答待ち中のコマンドを即座に失敗完了させて `bleMutex` を解放する。
      */
+    fun onDisconnected() {
+        currentCommandCompletion?.complete(Pair(false, "Disconnected"))
+        currentCommandCompletion = null
+    }
+
     suspend fun syncTime(connectionState: ConnectionState): Boolean {
         if (connectionState !is ConnectionState.Connected) {
             logManager.addLog("接続されていないため時刻同期を実行できません")
@@ -68,11 +58,13 @@ class BleDeviceManager(
                 currentCommandCompletion = timeCompletion
 
                 val currentTimestampSec = System.currentTimeMillis() / 1000
-                // マイコンはJST timestamp（+9時間）を期待している
                 val jstTimestampSec = currentTimestampSec + 32400
                 val timeCommand = "${BleConstants.CMD_TIME_SYNC}:$jstTimestampSec"
                 logManager.addLog("時刻同期コマンドを送信中: $timeCommand")
-                sendCommand(timeCommand)
+                if (!sendCommand(timeCommand)) {
+                    logManager.addLog("時刻同期コマンドの送信開始に失敗しました")
+                    return@withLock false
+                }
 
                 val (timeSyncSuccess, _) = withTimeoutOrNull(BleTimeoutConstants.TIME_SYNC_TIMEOUT_MS) {
                     timeCompletion.await()
@@ -94,12 +86,6 @@ class BleDeviceManager(
         }
     }
 
-    /**
-     * バッテリー電圧を取得する（cycleclock v0.2.0以降・旧ファームはERRORを返す）
-     *
-     * @param connectionState 現在の接続状態
-     * @return 電圧(ミリボルト)、失敗時・非対応時はnull
-     */
     suspend fun getBattery(connectionState: ConnectionState): Int? {
         if (connectionState !is ConnectionState.Connected) {
             return null
@@ -117,20 +103,18 @@ class BleDeviceManager(
                 val completion = CompletableDeferred<Pair<Boolean, String?>>()
                 currentCommandCompletion = completion
 
-                sendCommand(BleConstants.CMD_GET_BATTERY)
+                if (!sendCommand(BleConstants.CMD_GET_BATTERY)) {
+                    return@withLock null
+                }
 
                 val (success, response) = withTimeoutOrNull(BleTimeoutConstants.TIME_SYNC_TIMEOUT_MS) {
                     completion.await()
                 } ?: Pair(false, "タイムアウト")
 
                 if (!success) {
-                    // 旧ファーム(bikeclock/bikeclock_esp32)はERROR: Unknown commandを返す
                     logManager.addDebugLog("バッテリー取得失敗(旧ファームの可能性): ${response?.take(48)}")
                     null
                 } else {
-                    // 応答から電圧を抽出。固定長特性は末尾にゴミが付くことがあるため
-                    // 厳密な全文字列解析ではなく正規表現で数字部分だけを取り出す
-                    // (実被害: "OK:battery:36894508/" → toIntOrNull失敗で無音死亡)。
                     val mv = Regex("OK:battery:(\\d+)").find(response ?: "")?.groupValues?.get(1)?.toIntOrNull()
                     if (mv == null) {
                         logManager.addDebugLog("バッテリー応答の解析に失敗: ${response?.take(48)}")
@@ -147,11 +131,6 @@ class BleDeviceManager(
         }
     }
 
-    /**
-     * 通知分割転送の対応probe（cycleclock v0.4.23以降・旧ファームはERRORを返す）
-     *
-     * @return 受信バッファ上限(バイト)、非対応・失敗時はnull
-     */
     suspend fun getNotifyChunkMax(connectionState: ConnectionState): Int? {
         if (connectionState !is ConnectionState.Connected) {
             return null
@@ -169,14 +148,15 @@ class BleDeviceManager(
                 val completion = CompletableDeferred<Pair<Boolean, String?>>()
                 currentCommandCompletion = completion
 
-                sendCommand(BleConstants.CMD_GET_FEATURES)
+                if (!sendCommand(BleConstants.CMD_GET_FEATURES)) {
+                    return@withLock null
+                }
 
                 val (success, response) = withTimeoutOrNull(BleTimeoutConstants.TIME_SYNC_TIMEOUT_MS) {
                     completion.await()
                 } ?: Pair(false, "タイムアウト")
 
                 if (!success) {
-                    // 旧ファーム(bikeclock/bikeclock_esp32)はERROR: Unknown commandを返す
                     logManager.addDebugLog("機能probe失敗(旧ファームの可能性): ${response?.take(48)}")
                     null
                 } else {
@@ -199,54 +179,8 @@ class BleDeviceManager(
         }
     }
 
-    /**
-     * 定期時刻同期ジョブを開始する
-     * 1分ごとにベストエフォートで時刻同期を行う
-     */
-    fun startTimeSyncJob() {
-        timeSyncJob?.cancel()
-        timeSyncJob = scope.launch {
-            while (true) {
-                delay(TimeConstants.TIME_SYNC_INTERVAL_MS)
-                if (_currentOperation.value == BleOperation.IDLE) {
-                    // tryLockを使用して、他の操作をブロックしないようにする
-                    if (bleMutex.tryLock()) {
-                        try {
-                            if (_currentOperation.value == BleOperation.IDLE) {
-                                val periodicTimestampSec = System.currentTimeMillis() / 1000
-                                // マイコンはJST timestamp（+9時間）を期待している
-                                val jstTimestampSec = periodicTimestampSec + 32400
-                                val periodicTimeCommand = "${BleConstants.CMD_TIME_SYNC}:$jstTimestampSec"
-                                logManager.addLog("定期時刻同期コマンド送信 (ベストエフォート): $periodicTimeCommand")
-                                sendCommand(periodicTimeCommand)
-                            }
-                        } finally {
-                            bleMutex.unlock()
-                        }
-                    } else {
-                        logManager.addLog("定期時刻同期をスキップ: 他の操作が実行中です")
-                    }
-                }
-            }
-        }
-    }
-
-    /**
-     * 定期時刻同期ジョブを停止する
-     */
-    fun stopTimeSyncJob() {
-        timeSyncJob?.cancel()
-        timeSyncJob = null
-    }
-
-    /**
-     * レスポンスを処理する
-     *
-     * @param value 受信したデータ
-     * @param operation 現在のBLE操作
-     */
+    @Synchronized
     fun handleResponse(value: ByteArray, operation: BleOperation) {
-        // バイトをバッファに結合（文字列化せずにバイトのまま追加）
         rawResponseBuffer.write(value)
 
         when (operation) {
@@ -280,9 +214,7 @@ class BleDeviceManager(
                     rawResponseBuffer.reset()
                 }
             }
-            else -> {
-                // 他の操作は別のマネージャーで処理
-            }
+            else -> Unit
         }
     }
 }

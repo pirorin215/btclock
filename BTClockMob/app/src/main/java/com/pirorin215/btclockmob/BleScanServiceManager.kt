@@ -9,30 +9,19 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 
 object BleScanServiceManager {
-    /**
-     * BikeClockファミリーのデバイス名接頭辞。
-     * デバイス名をハードコードせず、この接頭辞でOSペアリング情報から対象を絞り込む（唯一の固定規約）。
-     */
     const val DEVICE_NAME_PREFIX = "BikeClock-"
 
-    /**
-     * BLEスキャンが実行中か(BleScanService が更新・health check が参照)。
-     * 「サービスは生きているがスキャンだけ停止」の沈黙を未接続時に検知して
-     * 再開要求する(v1.4.9以降は接続がスキャン発見経由のみのため重要)。
-     */
     @Volatile
     var isScanRunning: Boolean = false
 
-    /**
-     * 接続候補デバイスの発見通知。Pair の second はスキャン時の RSSI (dBm)。
-     * BleConnectionManager が RSSI 接続しきい値フィルタに使う
-     * （自転車レーダー gardia_radar と同一の仕組み）。
-     */
     private val _deviceFoundFlow = MutableSharedFlow<Pair<BluetoothDevice, Int>>(extraBufferCapacity = 1)
     val deviceFoundFlow: SharedFlow<Pair<BluetoothDevice, Int>> = _deviceFoundFlow.asSharedFlow()
 
     private val _restartScanFlow = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     val restartScanFlow: SharedFlow<Unit> = _restartScanFlow.asSharedFlow()
+
+    private val _stopScanFlow = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+    val stopScanFlow: SharedFlow<Unit> = _stopScanFlow.asSharedFlow()
 
     suspend fun emitDeviceFound(device: BluetoothDevice, rssi: Int) {
         _deviceFoundFlow.emit(Pair(device, rssi))
@@ -41,11 +30,12 @@ object BleScanServiceManager {
     suspend fun emitRestartScan() {
         _restartScanFlow.emit(Unit)
     }
+
+    suspend fun emitStopScan() {
+        _stopScanFlow.emit(Unit)
+    }
 }
 
-/**
- * OSとペアリング済み(bonded)の "BikeClock-" デバイス名を昇順で返す。
- */
 @SuppressLint("MissingPermission")
 fun bondedBikeClockDeviceNames(context: Context): List<String> {
     return runCatching {

@@ -123,7 +123,8 @@ class BleConnectionManager(
                     logManager.addLog("Connected to device")
                     userInitiatedDisconnect = false // Reset flag on successful connection
                     consecutivePoorRssiCount = 0    // 新しいリンクで判定カウントをリセット
-                    repository.requestMtu(517) // Request larger MTU for faster transfers
+                    // MTU(517) 要求と Service Discovery は BleRepository (GattSession) 内で直列実行される
+                    scope.launch { BleScanServiceManager.emitStopScan() }
                 }
                 is ConnectionState.Disconnected -> {
                     // Clean up resources
@@ -202,6 +203,7 @@ class BleConnectionManager(
                     }
 
                     logManager.addDebugLog("RSSI acceptable for connection: ${rssi}dBm (threshold: ${connectThreshold}dBm)")
+                    BleScanServiceManager.emitStopScan()
                     connect(device)
                 } else {
                     logManager.addDebugLog("Already connected. Skipping.")
@@ -342,16 +344,22 @@ class BleConnectionManager(
             }
 
             if (!isRunning) {
-                logManager.addLog("BleScanService is not running. Restarting...", LogLevel.ERROR)
-                val serviceIntent = Intent(context, BleScanService::class.java)
-                val started = com.pirorin215.permissioncore.PermissionGuard.safeStartBleScanService(
-                    context,
-                    serviceIntent
-                )
-                if (started) {
-                    logManager.addDebugLog("BleScanService restart command sent")
-                } else {
-                    logManager.addDebugLog("BleScanService restart skipped (permissions missing or bg-start blocked)")
+                val state = _connectionStateFlow.value
+                // ユーザー明示切断中や既に接続中は不要な BG サービス起動を行わない ([H-8])
+                if (!userInitiatedDisconnect &&
+                    (state is ConnectionState.Disconnected || state is ConnectionState.Error)
+                ) {
+                    logManager.addLog("BleScanService is not running. Restarting...", LogLevel.ERROR)
+                    val serviceIntent = Intent(context, BleScanService::class.java)
+                    val started = com.pirorin215.permissioncore.PermissionGuard.safeStartBleScanService(
+                        context,
+                        serviceIntent
+                    )
+                    if (started) {
+                        logManager.addDebugLog("BleScanService restart command sent")
+                    } else {
+                        logManager.addDebugLog("BleScanService restart skipped (permissions missing or bg-start blocked)")
+                    }
                 }
             } else {
                 // v1.4.10: サービスが生きていてもスキャンだけ停止したまま放置されると、

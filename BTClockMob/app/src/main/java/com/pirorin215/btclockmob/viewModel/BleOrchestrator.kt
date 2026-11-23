@@ -85,7 +85,6 @@ class BleOrchestrator(
     // デバイスマネージャーの初期化
     internal val bleDeviceManager by lazy {
         BleDeviceManager(
-            scope = scope,
             sendCommand = { command -> sendCommand(command) },
             logManager = logManager,
             _currentOperation = _currentOperation,
@@ -114,6 +113,10 @@ class BleOrchestrator(
             .onEach {
                 addDebugLog("disconnectSignal: Received - Handling disconnection, wasConnected=$wasConnected")
                 addLog("BLE disconnected")
+                // 切断時に定期時刻同期ジョブを停止し、進行中のコマンド待機を即時アンブロック ([M-8])
+                periodicTimeSyncJob?.cancel()
+                periodicTimeSyncJob = null
+                bleDeviceManager.onDisconnected()
                 // 停止: 定期履歴記録
                 stopPeriodicHistoryRecording()
                 // 保存: 切断時（直前が接続状態だった場合のみ）
@@ -161,7 +164,7 @@ class BleOrchestrator(
     }
 
     fun stop() {
-        bleDeviceManager.stopTimeSyncJob()
+        bleDeviceManager.onDisconnected()
         periodicTimeSyncJob?.cancel()
         periodicTimeSyncJob = null
         stopPeriodicHistoryRecording()
@@ -308,9 +311,9 @@ class BleOrchestrator(
         }
     }
 
-    fun sendCommand(command: String) {
+    fun sendCommand(command: String): Boolean {
         addLog("Sending command: $command")
-        repository.sendCommand(command)
+        return repository.sendCommand(command)
     }
 
     private fun sendAck(ackValue: ByteArray) {

@@ -18,7 +18,7 @@ pluginManagement {
     }
 }
 
-// 共有モジュール（権限チェック／案内 UI）を composite build で取り込む。
+// 共有モジュール（権限チェック／案内 UI／BLE 低層基盤）を composite build で取り込む。
 includeBuild("../../../Android/permissioncore") {
     dependencySubstitution {
         substitute(module("com.pirorin215:permissioncore")).using(project(":"))
@@ -27,6 +27,11 @@ includeBuild("../../../Android/permissioncore") {
 includeBuild("../../../Android/permissioncore-compose") {
     dependencySubstitution {
         substitute(module("com.pirorin215:permissioncore-compose")).using(project(":"))
+    }
+}
+includeBuild("../../../Android/blecore") {
+    dependencySubstitution {
+        substitute(module("com.pirorin215:blecore")).using(project(":"))
     }
 }
 
