@@ -374,6 +374,7 @@ void loop() {
     updateImuDump();   // Phase 14-B: IMU_DUMP チャンク送信の進行（要求時のみ動作）
     updateImuRecord();  // 未来録り: 4秒経過で handleImuDump 起動
     updateMotionSave();         // モデル保存(Flash書き込み)をBLEコールバック外で実行
+    updatePendingBleTasks();    // BLE設定保存・表示更新をコールバック外で実行
     // updateMotionInference は motionTask で実行（loopTask 8KB ではスタック不足）
 
     // メンテナンスモードの処理

@@ -14,6 +14,7 @@ import com.pirorin215.btclockmob.service.BleScanService
 import kotlinx.coroutines.Job
 import androidx.lifecycle.viewModelScope
 import com.pirorin215.btclockmob.BleScanServiceManager
+import com.pirorin215.btclockmob.connectedBondedBikeClockDevices
 import com.pirorin215.btclockmob.data.AppSettingsRepository
 import com.pirorin215.btclockmob.data.BleRepository
 import com.pirorin215.btclockmob.data.ConnectionState
@@ -55,28 +56,50 @@ class BleConnectionManager(
     //         Error扱いの自動再接続フローへ（近づけば強い状態で再接続される）
     private var consecutivePoorRssiCount = 0 // RSSIがしきい値を下回った連続回数
 
-    // Bluetooth状態変化を監視するBroadcastReceiver
+    // Bluetooth状態・ACL接続変化を監視するBroadcastReceiver
     private val bluetoothStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == BluetoothAdapter.ACTION_STATE_CHANGED) {
-                val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
-                when (state) {
-                    BluetoothAdapter.STATE_OFF -> {
-                        logManager.addDebugLog("Bluetooth turned OFF - disconnecting and cleaning up")
-                        // 接続状態を強制的に切断状態に設定
-                        scope.launch {
-                            disconnect()
-                            repository.close()
-                            _connectionStateFlow.value = ConnectionState.Disconnected
+            when (intent?.action) {
+                BluetoothAdapter.ACTION_STATE_CHANGED -> {
+                    val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+                    when (state) {
+                        BluetoothAdapter.STATE_OFF -> {
+                            logManager.addDebugLog("Bluetooth turned OFF - disconnecting and cleaning up")
+                            // 接続状態を強制的に切断状態に設定
+                            scope.launch {
+                                disconnect()
+                                repository.close()
+                                _connectionStateFlow.value = ConnectionState.Disconnected
+                            }
+                        }
+                        BluetoothAdapter.STATE_ON -> {
+                            logManager.addDebugLog("Bluetooth turned ON - attempting reconnection")
+                            userInitiatedDisconnect = false
+                            // Bluetooth ON時に再接続を試みる
+                            scope.launch {
+                                delay(1000L) // Bluetoothが完全に有効になるのを待つ
+                                restartScan(forceScan = true)
+                            }
                         }
                     }
-                    BluetoothAdapter.STATE_ON -> {
-                        logManager.addDebugLog("Bluetooth turned ON - attempting reconnection")
-                        userInitiatedDisconnect = false
-                        // Bluetooth ON時に再接続を試みる
+                }
+                BluetoothDevice.ACTION_ACL_CONNECTED -> {
+                    val device: BluetoothDevice? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+                    }
+                    if (device != null &&
+                        !userInitiatedDisconnect &&
+                        device.bondState == BluetoothDevice.BOND_BONDED &&
+                        device.name?.startsWith(BleScanServiceManager.DEVICE_NAME_PREFIX) == true
+                    ) {
+                        // OS の HID 自動接続がスキャンより先に ACL リンクを張った場合、
+                        // 端末側がアドバタイズを停止するためスキャン発見を待たず GATT 接続する
                         scope.launch {
-                            delay(1000L) // Bluetoothが完全に有効になるのを待つ
-                            restartScan(forceScan = true)
+                            delay(300L)
+                            connectIfReady(device, "ACL connected")
                         }
                     }
                 }
@@ -100,8 +123,11 @@ class BleConnectionManager(
         _connectionStateFlow.value = ConnectionState.Disconnected
         logManager.addDebugLog("BleConnectionManager: Initialized with state=Disconnected")
 
-        // Bluetooth状態変化を監視するBroadcastReceiverを登録
-        val filter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
+        // Bluetooth状態・ACL接続変化を監視するBroadcastReceiverを登録
+        val filter = IntentFilter().apply {
+            addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
+            addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
+        }
         context.registerReceiver(bluetoothStateReceiver, filter)
 
         // Collect connection state from the repository
@@ -241,15 +267,43 @@ class BleConnectionManager(
             return
         }
 
-        // 接続は常にスキャン発見経由（ペアリング済みの全BikeClockを待ち受け、
-        // 広告しているデバイスのRSSIを判定してから接続する）。
-        // bonded直接接続ショートカットは使わない: 電源の入っていないデバイスへの
-        // 接続試行で最大30秒待たされる問題と、スキャンを経由しないためRSSI接続
-        // フィルタを素通りする問題を避ける。
+        // OS レベルで既に接続中（HID 自動接続保持など）の BikeClock があれば
+        // アドバタイズ停止によりスキャンで見つからないため、既存 ACL リンクへ直接 GATT 接続する。
+        // 未起動機への connectGatt() ではないため 30 秒タイムアウト待ちは発生しない。
+        // スキャン経由ではないため接続時 RSSI フィルタはスキップし、接続後の readRemoteRssi() に委ねる。
+        if (tryConnectOsConnectedDevice()) {
+            return
+        }
+
+        // OS 未接続時はスキャン発見経由で待機する（電源未投入機への 30 秒接続待ちを回避）。
         logManager.addDebugLog("Requesting scan for any bonded BikeClock")
         scope.launch {
             BleScanServiceManager.emitRestartScan()
         }
+    }
+
+    private fun tryConnectOsConnectedDevice(): Boolean {
+        if (userInitiatedDisconnect) return false
+        val state = _connectionStateFlow.value
+        if (state !is ConnectionState.Disconnected && state !is ConnectionState.Error) {
+            return false
+        }
+        val device = connectedBondedBikeClockDevices(context).firstOrNull() ?: return false
+        scope.launch {
+            connectIfReady(device, "OS-connected device")
+        }
+        return true
+    }
+
+    private suspend fun connectIfReady(device: BluetoothDevice, reason: String) {
+        if (userInitiatedDisconnect) return
+        val state = _connectionStateFlow.value
+        if (state !is ConnectionState.Disconnected && state !is ConnectionState.Error) {
+            return
+        }
+        logManager.addLog("Connecting via $reason: ${device.name} (${device.address})")
+        BleScanServiceManager.emitStopScan()
+        connect(device)
     }
 
     fun connect(device: BluetoothDevice) {
@@ -366,7 +420,12 @@ class BleConnectionManager(
                 // 接続はスキャン発見経由のみ(v1.4.9)なので再接続できなくなる。
                 // 未接続(Disconnected/Error)かつスキャン停止なら再開を要求する。
                 val state = _connectionStateFlow.value
-                if (!BleScanServiceManager.isScanRunning &&
+                if (!userInitiatedDisconnect &&
+                    (state is ConnectionState.Disconnected || state is ConnectionState.Error) &&
+                    tryConnectOsConnectedDevice()
+                ) {
+                    logManager.addLog("Service health check: connected to OS-connected BikeClock")
+                } else if (!BleScanServiceManager.isScanRunning &&
                     (state is ConnectionState.Disconnected || state is ConnectionState.Error)
                 ) {
                     logManager.addLog("Scan stopped while disconnected - requesting scan restart")

@@ -10,7 +10,7 @@
 // XIAO BLE 版 (1.x.x) と区別するため 2.0.0 から開始
 #define FIRMWARE_VERSION_MAJOR 2
 #define FIRMWARE_VERSION_MINOR 0
-#define FIRMWARE_VERSION_PATCH 61
+#define FIRMWARE_VERSION_PATCH 62
 
 // --- GPIO Pin Definitions (ESP32-S3 SuperMini / 推奨案A) ---
 // TM1637 4-digit 7-segment display
@@ -406,6 +406,7 @@ void updateLedStateBasedOnStatus();
 // BLE関数プロトタイプ
 void setupBLE();
 void deinitBLE();
+void updatePendingBleTasks();
 void sendResponse(const char* message);
 bool sendBinary(const uint8_t* data, size_t len);   // Phase 14-B: バイナリ notify（IMUチャンク送信）
 void handleTimeSync(const char* command);

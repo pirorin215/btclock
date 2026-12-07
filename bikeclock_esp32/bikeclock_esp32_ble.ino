@@ -24,6 +24,14 @@ static NimBLEServer*         g_pServer      = nullptr;
 static NimBLEService*        g_pService     = nullptr;
 static NimBLECharacteristic* g_pCommandChar = nullptr;
 
+// --- BLEコールバック外（loop()）へ遅延実行する処理用フラグ・バッファ ---
+static portMUX_TYPE s_blePendingMux = portMUX_INITIALIZER_UNLOCKED;
+static volatile bool g_pendingTimeDisplayUpdate = false;
+static volatile bool g_pendingSaveSettings      = false;
+static volatile bool g_pendingSaveWifi          = false;
+static char g_pendingWifiSsid[WIFI_SSID_MAX_LEN + 1] = "";
+static char g_pendingWifiPass[WIFI_PASS_MAX_LEN + 1] = "";
+
 // ====================================================================
 // Server Callbacks（接続/切断）
 // ====================================================================
@@ -36,6 +44,8 @@ class BikeClockServerCallbacks : public NimBLEServerCallbacks {
         // 2接続（HID + アプリ）同時もこの1フラグで「接続中」を表す。
         g_deviceConnected = true;
         updateLedStateBasedOnStatus();
+        // 接続パラメータ設定（15ms-30ms間隔, latency=0, supervision timeout=4秒）
+        pServer->updateConnParams(connInfo.getConnHandle(), 12, 24, 0, 400);
     }
 
     void onDisconnect(NimBLEServer* pServer, NimBLEConnInfo& connInfo, int reason) override {
@@ -122,6 +132,7 @@ void setupBLE() {
     logPrint("BLE", "========================================");
 
     NimBLEDevice::init(BLE_DEVICE_NAME);
+    NimBLEDevice::setPower(ESP_PWR_LVL_P9);  // TX出力最大化(+9dBm)
 
     // ATT MTU を拡大（Phase 10: 通知本文 200B を1パケットで受信するため）
     // NimBLE デフォルト MTU 23B（ペイロード20B）では長文通知が送れない。
@@ -142,10 +153,12 @@ void setupBLE() {
     // Service
     g_pService = g_pServer->createService(BLE_SERVICE_UUID);
 
-    // Command Characteristic（双方向: READ | WRITE | NOTIFY）
+    // Command Characteristic（双方向: READ | WRITE | NOTIFY、暗号化必須でcycleclockと整合）
     g_pCommandChar = g_pService->createCharacteristic(
         BLE_CHAR_COMMAND_UUID,
-        NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::NOTIFY
+        NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::READ_ENC |
+        NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_ENC |
+        NIMBLE_PROPERTY::NOTIFY
     );
     g_pCommandChar->setCallbacks(new CommandCharCallbacks());
 
@@ -168,6 +181,8 @@ void setupBLE() {
     pAdvertising->setAppearance(0x03C1);  // HID Generic Keyboard (NimBLEHIDDevice.h: HID_KEYBOARD)
     pAdvertising->addServiceUUID(BLE_SERVICE_UUID);    // カスタムGATT（アプリ時刻同期）
     pAdvertising->addServiceUUID((uint16_t)0x1812);     // HID サービス（OS ペアリング用）
+    pAdvertising->setMinInterval(32);                   // 20ms (32 * 0.625ms)
+    pAdvertising->setMaxInterval(244);                  // 152.5ms (244 * 0.625ms)
     pAdvertising->enableScanResponse(true);
     pAdvertising->start();
 
@@ -210,13 +225,13 @@ void handleTimeSync(const char* command) {
         g_timeSynced = true;
         g_dateCache.valid = false;  // 日付キャッシュ無効化
 
-        updateLedStateBasedOnStatus();
         logPrint("BLE", "Time synced: %02d:%02d:%02d",
                  getHours(), getMinutes(), getSeconds());
 
         sendResponse("OK: Time synced");
         recordStartupTime();   // 初回同期時に起動時刻(JST)を記録（Phase 9 詳細表示用）
-        updateTimeDisplay();  // 即時表示更新
+        // 表示・LED更新は NimBLE コールバック外（loop()）で実行
+        g_pendingTimeDisplayUpdate = true;
     } else {
         logPrint("BLE", "Invalid timestamp: %s", tsStr);
         sendResponse("ERROR: Invalid timestamp format");
@@ -256,9 +271,9 @@ void handleKeyConfig(const char* command) {
     }
 
     if (i == NUM_HID_SWITCHES) {
-        saveSettings();
+        g_pendingSaveSettings = true;
         sendResponse("OK: keys updated");
-        logPrint("BLE", "All %d keys updated and saved.", NUM_HID_SWITCHES);
+        logPrint("BLE", "All %d keys updated (save scheduled).", NUM_HID_SWITCHES);
     } else {
         logPrint("BLE", "Error: only %d keys parsed. Expected %d.", i, NUM_HID_SWITCHES);
         sendResponse("ERROR: Invalid key format");
@@ -292,8 +307,15 @@ void handleWifiConfig(const char* command) {
         return;
     }
 
-    saveWifiConfig(ssid.c_str(), pass.c_str());
-    logPrint("BLE", "SET:wifi saved (SSID='%s', passLen=%u).",
+    portENTER_CRITICAL(&s_blePendingMux);
+    strncpy(g_pendingWifiSsid, ssid.c_str(), WIFI_SSID_MAX_LEN);
+    g_pendingWifiSsid[WIFI_SSID_MAX_LEN] = '\0';
+    strncpy(g_pendingWifiPass, pass.c_str(), WIFI_PASS_MAX_LEN);
+    g_pendingWifiPass[WIFI_PASS_MAX_LEN] = '\0';
+    g_pendingSaveWifi = true;
+    portEXIT_CRITICAL(&s_blePendingMux);
+
+    logPrint("BLE", "SET:wifi scheduled (SSID='%s', passLen=%u).",
              ssid.c_str(), (unsigned)pass.length());
     sendResponse("OK: wifi config saved");
 }
@@ -370,6 +392,31 @@ void handleNotify(const char* command) {
     logPrint("NOTIFY", "Received (app='%s', text=%d bytes): %s",
              g_notificationApp, (int)textLen,
              textLen > 0 ? g_notificationText : "(empty)");
+}
+
+// BLEコールバックからスケジュールされたブロッキング処理（LittleFS書込/表示更新）を loop() で実行
+void updatePendingBleTasks() {
+    if (g_pendingTimeDisplayUpdate) {
+        g_pendingTimeDisplayUpdate = false;
+        updateDisplayForCurrentMode();
+        updateLedStateBasedOnStatus();
+    }
+    if (g_pendingSaveSettings) {
+        g_pendingSaveSettings = false;
+        saveSettings();
+    }
+    if (g_pendingSaveWifi) {
+        char ssidBuf[WIFI_SSID_MAX_LEN + 1];
+        char passBuf[WIFI_PASS_MAX_LEN + 1];
+        portENTER_CRITICAL(&s_blePendingMux);
+        strncpy(ssidBuf, g_pendingWifiSsid, WIFI_SSID_MAX_LEN);
+        ssidBuf[WIFI_SSID_MAX_LEN] = '\0';
+        strncpy(passBuf, g_pendingWifiPass, WIFI_PASS_MAX_LEN);
+        passBuf[WIFI_PASS_MAX_LEN] = '\0';
+        g_pendingSaveWifi = false;
+        portEXIT_CRITICAL(&s_blePendingMux);
+        saveWifiConfig(ssidBuf, passBuf);
+    }
 }
 
 // BLEの deinit 処理（シャットダウン用）

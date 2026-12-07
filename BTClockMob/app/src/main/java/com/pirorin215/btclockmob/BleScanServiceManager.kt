@@ -3,6 +3,7 @@ package com.pirorin215.btclockmob
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
 import android.content.Context
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -45,5 +46,35 @@ fun bondedBikeClockDeviceNames(context: Context): List<String> {
             ?.filter { it.startsWith(BleScanServiceManager.DEVICE_NAME_PREFIX) }
             ?.sorted()
             ?: emptyList()
+    }.getOrDefault(emptyList())
+}
+
+/**
+ * Android OS レベルで既に BLE 接続中（HID 自動接続など）のペアリング済み BikeClock デバイスを返す。
+ * 未起動機へ connectGatt() しないため、OS が接続中として保持しているデバイスのみを対象とする。
+ */
+@SuppressLint("MissingPermission")
+fun connectedBondedBikeClockDevices(context: Context): List<BluetoothDevice> {
+    return runCatching {
+        val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+            ?: return emptyList()
+        val bondedAddresses = manager.adapter?.bondedDevices
+            ?.filter {
+                it.bondState == BluetoothDevice.BOND_BONDED &&
+                    it.name?.startsWith(BleScanServiceManager.DEVICE_NAME_PREFIX) == true
+            }
+            ?.map { it.address }
+            ?.toSet()
+            ?: return emptyList()
+        if (bondedAddresses.isEmpty()) return emptyList()
+
+        val connected = buildList {
+            addAll(manager.getConnectedDevices(BluetoothProfile.GATT))
+            addAll(manager.getConnectedDevices(BluetoothProfile.GATT_SERVER))
+        }
+        connected
+            .distinctBy { it.address }
+            .filter { it.address in bondedAddresses }
+            .sortedBy { it.name ?: it.address }
     }.getOrDefault(emptyList())
 }
